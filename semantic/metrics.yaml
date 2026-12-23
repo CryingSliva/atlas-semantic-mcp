@@ -1,0 +1,276 @@
+metrics:
+  - metric_id: total_marketing_fee_rate
+    name: 营销总费率
+    version: "v2.0"
+    aliases: ["总费率", "营销费率", "费率告警"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "营销总费用（广告费+渠道佣金+平台服务费）占财务净收入比例；不含 FBA 仓储费，单国家或周期超过 20% 触发告警。"
+    grain: "dt / month × country_code × sales_channel"
+    truth_source: finance_only
+    primary_table: dws_fin_eu_payment_ds
+    sql_formula: "SUM(ad_spend_fin_eur + channel_commission_eur + platform_service_fee_eur) / NULLIF(SUM(net_revenue_eur), 0)"
+    forbidden_aggs:
+      - "禁止将 fba_storage_fee_eur 计入分子"
+      - "禁止用广告表 attr_revenue_eur 作为财务费用分母"
+    forbidden_drilldowns:
+      - "禁止读取 dws_adv_eu_campaign_stat_ds 混算总费率"
+    caveats: "营销总费率属于财务管报真相层（finance_only），告警红线为 0.20。"
+    verified_sql_example: |
+      SELECT country_code,
+             STRFTIME(dt, '%Y-%m') AS month_str,
+             ROUND(SUM(ad_spend_fin_eur + channel_commission_eur + platform_service_fee_eur) / NULLIF(SUM(net_revenue_eur), 0), 4) AS total_marketing_fee_rate
+      FROM dws_fin_eu_payment_ds
+      GROUP BY 1, 2
+      ORDER BY total_marketing_fee_rate DESC
+
+  - metric_id: roas
+    name: 广告投入产出比（ROAS）
+    version: "v2.1"
+    aliases: ["投产比", "广告ROI", "ROAS"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "广告归因收入除以广告花费；跨日/跨国/跨渠道汇总必须用分子分母求和相除，严禁对 daily_roas 求平均。"
+    grain: "dt × country_code × channel_code × campaign_id"
+    truth_source: ad_platform
+    primary_table: dws_adv_eu_campaign_stat_ds
+    sql_formula: "SUM(attr_revenue_eur) / NULLIF(SUM(spend_eur), 0)"
+    forbidden_aggs:
+      - "禁止 AVG(daily_roas) 或 SUM(daily_roas)"
+    forbidden_drilldowns: []
+    caveats: "Criteo/RTB House 归因收入以 GA4 代理为准（attribution_window_days=0）；Amazon SP/SB-CPC 为 7 天，SB-vCPM/SD/DSP 为 14 天。"
+    verified_sql_example: |
+      SELECT channel_code,
+             ROUND(SUM(attr_revenue_eur) / NULLIF(SUM(spend_eur), 0), 4) AS roas
+      FROM dws_adv_eu_campaign_stat_ds
+      GROUP BY 1
+      ORDER BY roas DESC
+
+  - metric_id: cvr
+    name: 广告点击转化率（CVR）
+    version: "v1.4"
+    aliases: ["转化率", "CVR", "点击转化率"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "广告订单数除以点击数；任意聚合维度必须用原子分子分母重算，严禁对 daily_cvr 求平均。"
+    grain: "dt × country_code × channel_code × campaign_id"
+    truth_source: ad_platform
+    primary_table: dws_adv_eu_campaign_stat_ds
+    sql_formula: "SUM(orders) * 1.0 / NULLIF(SUM(clicks), 0)"
+    forbidden_aggs:
+      - "禁止 AVG(daily_cvr) 或 SUM(daily_cvr)"
+    forbidden_drilldowns: []
+    caveats: "比率不可直接平均，避免辛普森悖论。"
+    verified_sql_example: |
+      SELECT country_code,
+             ROUND(SUM(orders) * 1.0 / NULLIF(SUM(clicks), 0), 4) AS cvr
+      FROM dws_adv_eu_campaign_stat_ds
+      GROUP BY 1
+      ORDER BY cvr DESC
+
+  - metric_id: ctr
+    name: 广告点击率（CTR）
+    version: "v1.2"
+    aliases: ["点击率", "CTR"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "广告点击数除以展示数。"
+    grain: "dt × country_code × channel_code × campaign_id"
+    truth_source: ad_platform
+    primary_table: dws_adv_eu_campaign_stat_ds
+    sql_formula: "SUM(clicks) * 1.0 / NULLIF(SUM(impressions), 0)"
+    forbidden_aggs:
+      - "禁止对日级比率直接 AVG"
+    forbidden_drilldowns: []
+    caveats: "不同渠道点击定义已于 DWD 层对齐（Link Click 与常规 Click）。"
+    verified_sql_example: |
+      SELECT channel_code,
+             ROUND(SUM(clicks) * 1.0 / NULLIF(SUM(impressions), 0), 4) AS ctr
+      FROM dws_adv_eu_campaign_stat_ds
+      GROUP BY 1
+      ORDER BY ctr DESC
+
+  - metric_id: atc_rate
+    name: 加购率（ATC Rate）
+    version: "v1.1"
+    aliases: ["加购率", "ATC", "加购转化率"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "加购次数除以点击数，衡量着陆页意向承接能力。"
+    grain: "dt × country_code × channel_code × campaign_id"
+    truth_source: ad_platform
+    primary_table: dws_adv_eu_campaign_stat_ds
+    sql_formula: "SUM(add_to_cart) * 1.0 / NULLIF(SUM(clicks), 0)"
+    forbidden_aggs: []
+    forbidden_drilldowns: []
+    caveats: "跨渠道比较时建议区分 sales_ad 与 brand_ad。"
+    verified_sql_example: |
+      SELECT channel_code,
+             ROUND(SUM(add_to_cart) * 1.0 / NULLIF(SUM(clicks), 0), 4) AS atc_rate
+      FROM dws_adv_eu_campaign_stat_ds
+      WHERE ad_type = 'sales_ad'
+      GROUP BY 1
+      ORDER BY atc_rate DESC
+
+  - metric_id: cpc
+    name: 单次点击成本（CPC）
+    version: "v1.0"
+    aliases: ["CPC", "点击成本"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "广告花费欧元金额除以总点击数。"
+    grain: "dt × country_code × channel_code × campaign_id"
+    truth_source: ad_platform
+    primary_table: dws_adv_eu_campaign_stat_ds
+    sql_formula: "SUM(spend_eur) / NULLIF(SUM(clicks), 0)"
+    forbidden_aggs: []
+    forbidden_drilldowns: []
+    caveats: "多币种已按日汇率折算为 spend_eur。"
+    verified_sql_example: |
+      SELECT channel_code,
+             ROUND(SUM(spend_eur) / NULLIF(SUM(clicks), 0), 4) AS cpc
+      FROM dws_adv_eu_campaign_stat_ds
+      GROUP BY 1
+      ORDER BY cpc ASC
+
+  - metric_id: cpa
+    name: 单笔订单获客成本（CPA）
+    version: "v1.0"
+    aliases: ["CPA", "单均成本", "获客成本"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "广告花费欧元金额除以广告归因订单数。"
+    grain: "dt × country_code × channel_code × campaign_id"
+    truth_source: ad_platform
+    primary_table: dws_adv_eu_campaign_stat_ds
+    sql_formula: "SUM(spend_eur) / NULLIF(SUM(orders), 0)"
+    forbidden_aggs: []
+    forbidden_drilldowns: []
+    caveats: "若仅评估销售转化效率应过滤 ad_type='sales_ad'。"
+    verified_sql_example: |
+      SELECT country_code,
+             ROUND(SUM(spend_eur) / NULLIF(SUM(orders), 0), 4) AS cpa
+      FROM dws_adv_eu_campaign_stat_ds
+      WHERE ad_type = 'sales_ad'
+      GROUP BY 1
+      ORDER BY cpa ASC
+
+  - metric_id: finance_net_revenue
+    name: 财务权威净收入
+    version: "v2.0"
+    aliases: ["财务净收入", "净收入", "管报收入"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "财务管报口径净收入（不含税、扣退货与折扣），是经营总览与目标达成的唯一权威收入。"
+    grain: "dt × country_code × sales_channel"
+    truth_source: finance_only
+    primary_table: dws_fin_eu_payment_ds
+    sql_formula: "SUM(net_revenue_eur)"
+    forbidden_aggs:
+      - "禁止与 dws_adv_eu_campaign_stat_ds 直接行级 JOIN 后求和（会造成重复放大）"
+    forbidden_drilldowns: []
+    caveats: "与广告归因收入 attr_revenue_eur 存在 15%~25% 口径差异，比对差异须分别在 CTE 中先聚合到相同粒度。"
+    verified_sql_example: |
+      SELECT country_code, ROUND(SUM(net_revenue_eur), 2) AS net_revenue_eur
+      FROM dws_fin_eu_payment_ds
+      GROUP BY 1
+      ORDER BY net_revenue_eur DESC
+
+  - metric_id: target_achievement_rate
+    name: 月度净收入目标达成率
+    version: "v1.3"
+    aliases: ["目标达成率", "达成率", "月度达成"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "财务月度实际净收入除以月度滚动目标净收入；关联 dwd_trd_rolling_target_mi 前必须在 CTE 中先按 (month_str, country_code) 聚合。"
+    grain: "month_str × country_code"
+    truth_source: target_join
+    primary_table: dws_fin_eu_payment_ds
+    sql_formula: "actual.net_revenue_eur / NULLIF(t.target_net_revenue_eur, 0)"
+    forbidden_aggs:
+      - "禁止日粒度事实表与月粒度目标表直接 JOIN（会产生 30~60 倍 Fan-out 扇出膨胀）"
+    forbidden_drilldowns: []
+    caveats: "必须先聚合再 JOIN 月度目标表。"
+    verified_sql_example: |
+      WITH fin_m AS (
+        SELECT STRFTIME(dt, '%Y-%m') AS month_str,
+               country_code,
+               SUM(net_revenue_eur) AS actual_rev
+        FROM dws_fin_eu_payment_ds
+        GROUP BY 1, 2
+      )
+      SELECT f.month_str,
+             f.country_code,
+             ROUND(f.actual_rev / NULLIF(t.target_net_revenue_eur, 0), 4) AS achievement_rate
+      FROM fin_m f
+      JOIN dwd_trd_rolling_target_mi t
+        ON f.month_str = t.month_str AND f.country_code = t.country_code
+      ORDER BY achievement_rate DESC
+
+  - metric_id: brand_marketing_spend
+    name: 品牌营销费用
+    version: "v1.0"
+    aliases: ["品牌费用", "品牌营销", "品牌投放费"]
+    source_trust: business_original
+    lifecycle: confirmed
+    is_finalized: true
+    definition: "财务管报口径下的品牌营销投入，仅支持国家/月份/销售渠道总览汇总。"
+    grain: "dt × country_code × sales_channel"
+    truth_source: finance_only
+    primary_table: dws_fin_eu_payment_ds
+    sql_formula: "SUM(brand_marketing_spend_eur)"
+    forbidden_aggs: []
+    forbidden_drilldowns:
+      - "禁止下钻至 channel_code、campaign_id、clicks、impressions、add_to_cart 或 orders 漏斗层"
+    caveats: "财务口径与投放后台粒度不一致，严禁强行分摊到具体广告漏斗。"
+    verified_sql_example: |
+      SELECT STRFTIME(dt, '%Y-%m') AS month_str,
+             country_code,
+             ROUND(SUM(brand_marketing_spend_eur), 2) AS brand_marketing_spend_eur
+      FROM dws_fin_eu_payment_ds
+      GROUP BY 1, 2
+      ORDER BY brand_marketing_spend_eur DESC
+
+  # 以下 2 个指标刻意保持未定稿/TBD 状态，用于验证 5 重 source-confirmed 门禁与拒答机制
+  - metric_id: net_ltv_365d
+    name: 365天客户净生命周期价值
+    version: "v0.1"
+    aliases: ["LTV", "365天LTV", "生命周期价值", "LTV/CAC"]
+    source_trust: ai_extracted
+    lifecycle: draft
+    is_finalized: false
+    definition: "TBD：待财务确认复购退货扣减与毛利折现规则。"
+    grain: "country_code × cohort_month"
+    truth_source: finance_only
+    primary_table: dws_fin_eu_payment_ds
+    sql_formula: "TBD"
+    forbidden_aggs: []
+    forbidden_drilldowns: []
+    caveats: "未定稿指标，禁止用于对外经营分析或 Text2SQL 自动取数。"
+    verified_sql_example: ""
+
+  - metric_id: projected_q4_margin
+    name: Q4预测贡献毛利率
+    version: "v0.1"
+    aliases: ["Q4毛利率", "预测毛利", "Q4贡献毛利率"]
+    source_trust: dev_inferred
+    lifecycle: pending_clarification
+    is_finalized: false
+    definition: "待确认：物流海运补贴分摊系数尚未经财务 BP 签字。"
+    grain: "quarter × country_code"
+    truth_source: finance_only
+    primary_table: dws_fin_eu_payment_ds
+    sql_formula: ""
+    forbidden_aggs: []
+    forbidden_drilldowns: []
+    caveats: "无财务签字依据，必须拒答。"
+    verified_sql_example: ""
