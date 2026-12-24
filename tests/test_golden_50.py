@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 from atlas_mcp.data_gen import init_database
-from atlas_mcp.eval_runner import load_golden_questions, verify_golden_suite
+from atlas_mcp.eval_runner import _results_match, load_golden_questions, verify_golden_suite
 from atlas_mcp.rag_baseline import SimpleRAGRetriever
 
 
@@ -38,3 +38,19 @@ def test_rag_baseline_retrieves_relevant_chunks() -> None:
     chunks = rag.retrieve("营销总费率能不能包含 FBA 仓储费", top_k=2)
     assert chunks
     assert any("fba_storage_fee_eur" in c for c in chunks)
+
+
+def test_results_match_month_and_column_order() -> None:
+    import datetime as dt
+
+    golden = [("2026-01", "DE", 123.45), ("2026-02", "UK", 678.90)]
+    pred_same = [("DE", dt.date(2026, 1, 1), 123.45), ("UK", "2026-02-01 00:00:00", 678.90)]
+    assert _results_match(golden, pred_same) is True
+
+    # 数值错误必须拒绝
+    pred_wrong_val = [("DE", "2026-01-01", 999.0), ("UK", "2026-02-01", 678.90)]
+    assert _results_match(golden, pred_wrong_val) is False
+
+    # 跨行错位（月份与国家配对被打乱）必须拒绝
+    pred_swapped_pair = [("UK", "2026-01-01", 123.45), ("DE", "2026-02-01", 678.90)]
+    assert _results_match(golden, pred_swapped_pair) is False

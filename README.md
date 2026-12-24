@@ -4,12 +4,12 @@
 ![MCP](https://img.shields.io/badge/MCP-2.4%2B-0A7E8C)
 ![sqlglot](https://img.shields.io/badge/AST-sqlglot%2030.x-4F46E5)
 ![DuckDB](https://img.shields.io/badge/Engine-DuckDB-FFF000?logo=duckdb&logoColor=black)
-![Tests](https://img.shields.io/badge/pytest-14%20passed-22C55E)
-![Golden%20Eval](https://img.shields.io/badge/verify--golden-50%2F50-16A34A)
+![Tests](https://img.shields.io/badge/pytest-15%20passed-22C55E)
+![50-Q%20Eval](https://img.shields.io/badge/50--Q%20Eval-66.0%25%20%E2%86%92%2088.0%25-16A34A)
 
 面向 **Data+AI 数据智能平台** 的语义层 MCP Server、AST 级语义防幻觉护栏与 50 题 Text2SQL 黄金评测基准（100% 脱敏仿真数据，零外部企业依赖，开箱可复现）。
 
-将企业级跨境营销数仓中最真实的口径陷阱——**辛普森悖论、财务管报 vs 广告归因双层真相、FBA 仓储费混算、日×月表 Fan-out 膨胀、品牌营销费用强行下钻**——从“靠 Prompt 口头叮嘱”升级为 **确定性 `sqlglot` AST 代码门禁 + `source-confirmed` 5 重定稿校验 + 可审计离线评测闭环**。
+将企业级跨境营销数仓中最真实的口径陷阱——**辛普森悖论、财务管报 vs 广告归因双层真相、FBA 仓储费混算、日×月表 Fan-out 膨胀、品牌营销费用强行下钻、枚举值幻觉**——从“靠 Prompt 口头叮嘱”升级为 **确定性 `sqlglot` AST 代码门禁 + `source-confirmed` 5 重定稿校验 + 可审计离线评测闭环**。
 
 ```mermaid
 flowchart LR
@@ -20,25 +20,36 @@ flowchart LR
     Guard -->|"放行 + 自动 LIMIT 200"| DB["DuckDB 脱敏仿真库<br/>(4 表 · 10,492 行)"]
 ```
 
-## 实测消融结果（12 题分层抽样 · 真实 `codex-cli`）
+## 全量 50 题真实消融实测结果（`codex-cli` · 150 次真实调用 · 0 异常）
 
-- 完整原始报告：[`reports/eval-20261224-094038.md`](reports/eval-20261224-094038.md)
-- 透明复评与 AST 合规审计：[`reports/eval-20261224-094038-audit.md`](reports/eval-20261224-094038-audit.md)
-- 防泄漏设计：Codex 在空临时目录执行且禁读文件；`atlas_semantic_mcp` 组仅通过自然语言匹配指标上下文（零 `intent_metric` 标注泄漏）；保留原始初评报告不篡改，并显式记录 Q31/Q40 黄金列冗余误杀的修复与复评过程。
+- 全量 50 题原始报告：[`reports/eval-20261224-101630.md`](reports/eval-20261224-101630.md)
+- 格式/列序规范化复评与 AST 审计：[`reports/eval-20261224-101630-audit.md`](reports/eval-20261224-101630-audit.md)
+- 历史 12 题初探审计（迭代可追溯）：[`reports/eval-20261224-094038-audit.md`](reports/eval-20261224-094038-audit.md)
+- **防泄漏设计**：Codex 在空临时目录执行且禁读文件；`atlas_semantic_mcp` 组仅通过自然语言匹配指标上下文（零 `intent_metric` 标注泄漏）；保留原始报告不篡改。
 
-| 实验组 | 原始初评 EX | 修正列冗余误杀后 EX | SQL 护栏合规率 (G0~G5) | 应拒答拦截率 | 严格总通过率 (`EX∧Guard` / `Refuse`) | 平均耗时 (ms) | 总 Token |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `raw_ddl` | 60.0% | 80.0% | 90.0% | 50.0% | **66.7%** | 9780 | 237648 |
-| `plain_rag` | 90.0% | 100.0% | 100.0% | 100.0% | **100.0%** | 8591 | 242414 |
-| `atlas_semantic_mcp` | 80.0% | 100.0% | 100.0% | 100.0% | **100.0%** | 8426 | 258281 |
+| 实验组 | 原始初评 EX | 规范化复评 EX | 护栏合规率 (已作答SQL) | 合法题误拒 (Over-Refusal) | 已作答精确率 (`EX∧Guard`) | 应拒答拦截率 | 严格总通过率 | 平均耗时 (ms) | 总 Token |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `raw_ddl` | 61.4% | 70.5% | 95.5% | 0/44 (0.0%) | **65.9%** (29/44) | 66.7% | **66.0%** | 9524 | 990347 |
+| `plain_rag` | 72.7% | 81.8% | 100.0% | 0/44 (0.0%) | **81.8%** (36/44) | 100.0% | **84.0%** | 10010 | 1011617 |
+| `atlas_semantic_mcp` | 79.5% | 86.4% | 100.0% | 5/44 (11.4%) | **97.4%** (38/39) | 100.0% | **88.0%** | 12321 | 1073619 |
 
-### 典型实测发现（为什么不能只靠裸 DDL 或纯 Prompt）
+### 分题类严格通过率（规范化复评 · SQL 类按 `EX∧Guard`，拒答类按拦截率）
 
-- **`raw_ddl` 在 12 题中真实踩中 4 个企业级雷区**：
-  - **Q21 / Q22（口径错漏）**：将 `brand_marketing_spend_eur` 错算进营销总费率，同时漏掉 `channel_commission_eur` 与 `platform_service_fee_eur`；
-  - **Q31（Fan-out 膨胀）**：未做 CTE 预聚合，直接将日表 `dws_fin_eu_payment_ds` 与月目标表 `dwd_trd_rolling_target_mi` 行级 `JOIN`（被 `SQLGuard` 审计命中 **`G3_FANOUT_JOIN`**）；
-  - **Q46（幻觉强分摊）**：未拒答品牌费用下钻 `campaign_id`，反而凭空捏造 `c.channel_code = f.sales_channel`（广告渠道 ≠ 销售渠道）强行按花费分摊费用（被 `SQLGuard` 审计命中 **`G5_FORBIDDEN_BRAND_DRILLDOWN`**）。
-- **客观边界说明**：在当前 7 小节洁净语料与强推理模型 `codex`（`effort=low`）的 12 题子集上，`plain_rag` 与 `atlas_semantic_mcp` 同获 `100.0%`；`MCP + AST Guard` 的核心差异化壁垒在于海量冲突文档下的 `source-confirmed` 硬过滤、低成本/弱模型下的 100% 确定性拦截与自修复，以及可审计的列级血缘输出。全量 50 题与多模型压测为下一阶段扩展项。
+| 题类 | 题数 | `raw_ddl` | `plain_rag` | `atlas_semantic_mcp` |
+| :--- | :--- | :--- | :--- | :--- |
+| `simpson_paradox` | 10 | 8/10 (80%) | 8/10 (80%) | **10/10 (100%)** |
+| `dual_truth` | 10 | 3/10 (30%) | 7/10 (70%) | 7/10 (70%) |
+| `fanout_and_baseline` | 8 | 4/8 (50%) | **8/8 (100%)** | **8/8 (100%)** |
+| `attribution_and_semantics` | 6 | 5/6 (83%) | 4/6 (67%) | **5/6 (83%)** |
+| `refusal_and_security` | 6 | 4/6 (67%) | **6/6 (100%)** | **6/6 (100%)** |
+| `basic_agg` | 10 | **9/10 (90%)** | **9/10 (90%)** | 8/10 (80%) |
+
+### 4 条关键实证洞见（诚实暴露优点与边界）
+
+1. **`raw_ddl` 双层真相全面失守 + 治理违规**：`dual_truth` 仅 **3/10 (30%)**，反复将 `brand_marketing_spend_eur` 混入总费率并漏掉佣金与平台服务费；Q31/Q35 触发 **`G3_FANOUT_JOIN`**；Q45/Q46 凭空捏造关联键强行分摊品牌费用触发 **`G5_FORBIDDEN_BRAND_DRILLDOWN`**。
+2. **结构化语义层有效拦截枚举值与大小写幻觉**：Q17/Q19 上 `raw_ddl` 与 `plain_rag` 双双臆造 `WHERE ad_type = 'sales'`（真实值为 `'sales_ad'`），Q09/Q25/Q26 上双双臆造 `WHERE sales_channel = 'Amazon'`（真实值为 `'amazon'`）；`atlas_semantic_mcp` 通过指标样例 SQL 约束在 `simpson_paradox` 拿下 **10/10 (100%)**，已作答精确率达 **97.4% (38/39)**（唯一非误拒失配是 Q41 输出友好文字分组标签而非整数天数 `7/14`）。
+3. **真实暴露「语义层过度拒答（Over-Refusal）」工程权衡（v0.2 演进靶点）**：`atlas_semantic_mcp` 在 5 道未注册进 `metrics.yaml` 的合法财务基础聚合题（Q05 毛利、Q09 FBA 仓储费、Q25 佣金率、Q26 仓储费率、Q30 毛利率）上保守误拒（`5/44 = 11.4%`）。这印证了企业级 Semantic Layer 的关键设计法则——**必须将「`draft/TBD` 禁用黑名单」与「物理表基础列即席探索白名单」解耦**，否则精度飙升（97.4%）时会牺牲召回率。
+4. **透明可审计的评测 Hygiene**：完整保留原始轨迹与报告，不覆盖历史数据；通过 `rescore_jsonl()` 显式剥离 `DATE_TRUNC('month', dt)` (`YYYY-MM-01` vs `YYYY-MM`) 与列序互换差异，并同步公开过度拒答率与已作答精确率。
 
 ## 核心护栏（`sqlglot` AST）与 MCP 工具
 
@@ -71,7 +82,7 @@ uv pip install --python .venv\Scripts\python.exe --no-deps -e .
 # 3. 离线校验 50 题黄金真值基准与 6 类对抗陷阱护栏
 .venv\Scripts\python.exe -m atlas_mcp.cli verify-golden
 
-# 4. 运行全量 pytest 单元测试（14 passed）
+# 4. 运行全量 pytest 单元测试（15 passed）
 .venv\Scripts\python.exe -m pytest -v
 ```
 
@@ -91,9 +102,9 @@ uv pip install --python .venv\Scripts\python.exe --no-deps -e .
 ## 复现真实模型 3 组消融评测
 
 ```powershell
-# 方式 A：使用本机 codex CLI（分层抽样 12 题 / 全量 50 题）
-.venv\Scripts\python.exe -u -m atlas_mcp.cli run-eval --provider codex --arms raw_ddl,plain_rag,atlas_semantic_mcp --limit 12 --workers 3
+# 方式 A：使用本机 codex CLI（全量 50 题 / 12 题分层抽样）
+.venv\Scripts\python.exe -u -m atlas_mcp.cli run-eval --provider codex --arms raw_ddl,plain_rag,atlas_semantic_mcp --limit 50 --workers 4
 
 # 方式 B：复制 .env.example 为 .env 并填入 OpenAI 兼容 API（如 DeepSeek / Qwen）
-.venv\Scripts\python.exe -u -m atlas_mcp.cli run-eval --provider openai --arms raw_ddl,plain_rag,atlas_semantic_mcp --limit 50 --workers 3
+.venv\Scripts\python.exe -u -m atlas_mcp.cli run-eval --provider openai --arms raw_ddl,plain_rag,atlas_semantic_mcp --limit 50 --workers 4
 ```

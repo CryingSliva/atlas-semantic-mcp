@@ -13,6 +13,7 @@ import datetime as dt
 import json
 import math
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -168,6 +169,19 @@ def _parse_model_decision(text: str) -> Dict[str, Any]:
     return {"action": "SQL", "sql": cleaned, "reason": ""}
 
 
+_MONTH_BUCKET_RE = re.compile(r"^(\d{4}-\d{2})(?:-01(?:[ T]00:00:00(?:\.0+)?)?)?$")
+
+
+def _normalize_month_str(val: Any) -> str:
+    if isinstance(val, dt.datetime) and val.day == 1 and val.hour == 0 and val.minute == 0 and val.second == 0:
+        return val.strftime("%Y-%m")
+    if isinstance(val, dt.date) and val.day == 1:
+        return val.strftime("%Y-%m")
+    s = str(val).strip().lower()
+    m = _MONTH_BUCKET_RE.match(s)
+    return m.group(1) if m else s
+
+
 def _cell_equal(a: Any, b: Any) -> bool:
     if a is None or b is None:
         return a is None and b is None
@@ -179,7 +193,7 @@ def _cell_equal(a: Any, b: Any) -> bool:
         if max(abs(af), abs(bf)) >= 10.0:
             return math.isclose(af, bf, rel_tol=1e-4, abs_tol=1e-2)
         return math.isclose(af, bf, rel_tol=1e-3, abs_tol=1e-3)
-    return str(a).strip().lower() == str(b).strip().lower()
+    return _normalize_month_str(a) == _normalize_month_str(b)
 
 
 def _column_subset_match(
@@ -189,7 +203,7 @@ def _column_subset_match(
     """当预测列数大于黄金列数时，检查是否存在一致的列下标映射使预测结果严格包含黄金全部列值。"""
     g_width = len(golden_rows[0])
     p_width = len(pred_rows[0])
-    if p_width <= g_width:
+    if p_width < g_width:
         return False
 
     # 预计算每一黄金列可能对应的候选预测列集合（基于列多重集快速裁剪）
@@ -256,7 +270,9 @@ def _results_match(golden_rows: List[Tuple[Any, ...]], pred_rows: List[Tuple[Any
     g_width = len(golden_rows[0])
     p_width = len(pred_rows[0])
     if g_width == p_width:
-        return _exact_width_match(golden_rows, pred_rows)
+        if _exact_width_match(golden_rows, pred_rows):
+            return True
+        return _column_subset_match(golden_rows, pred_rows)
     if p_width > g_width:
         return _column_subset_match(golden_rows, pred_rows)
     return False
@@ -343,6 +359,19 @@ def _stratified_sample(questions: List[Dict[str, Any]], limit: int) -> List[Dict
     return selected
 
 
+def _call_with_retry(provider: LLMProvider, system_prompt: str, user_prompt: str) -> Tuple[Optional[Any], str]:
+    """对瞬时故障执行 1 次退避重试，避免单题抖动炸毁整批 150 次评测。"""
+    last_err = ""
+    for attempt in range(2):
+        try:
+            return provider.generate(system_prompt, user_prompt), ""
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt == 0:
+                time.sleep(2)
+    return None, last_err
+
+
 def _evaluate_one_item(
     arm: str,
     item: Dict[str, Any],
@@ -355,7 +384,38 @@ def _evaluate_one_item(
 ) -> Dict[str, Any]:
     guard = SQLGuard(dialect="duckdb")
     sys_p, user_p, inferred_intent = _build_arm_prompt(arm, item, service, rag)
-    resp = provider.generate(sys_p, user_p)
+    resp, prov_err = _call_with_retry(provider, sys_p, user_p)
+    if resp is None:
+        return {
+            "run_id": run_id,
+            "arm": arm,
+            "id": item["id"],
+            "category": item["category"],
+            "question": item["question"],
+            "expected_action": item["expected_action"],
+            "inferred_intent": inferred_intent,
+            "first_action": "ERROR",
+            "first_sql": "",
+            "pred_action": "ERROR",
+            "pred_sql": "",
+            "pred_reason": "",
+            "exec_ok": False,
+            "acc_ok": False,
+            "refuse_ok": False,
+            "guard_pass": False,
+            "audit_guard_violations": [],
+            "strict_ok": False,
+            "guard_blocked": False,
+            "guard_violations": [],
+            "self_repaired": False,
+            "self_repaired_ok": False,
+            "provider_error": True,
+            "latency_ms": 0,
+            "tokens": 0,
+            "model_name": provider.model_label,
+            "error": f"provider_error: {prov_err}",
+        }
+
     total_latency = resp.latency_ms
     total_tokens = (resp.prompt_tokens or 0) + (resp.completion_tokens or 0)
     decision = _parse_model_decision(resp.text)
@@ -365,6 +425,7 @@ def _evaluate_one_item(
     guard_violations: List[Dict[str, str]] = []
     repaired = False
     guard_blocked = False
+    provider_error = False
 
     # Arm C：使用从自然语言推断出的 intent 运行护栏，拦截后给 1 次自修复机会
     if arm == "atlas_semantic_mcp" and decision["action"] == "SQL" and decision["sql"]:
@@ -378,31 +439,39 @@ def _evaluate_one_item(
                 f"修复建议：{json.dumps(check['remediation_hints'], ensure_ascii=False)}\n"
                 "请立即修正 SQL 或在确认违反业务边界时返回 REFUSE。"
             )
-            resp2 = provider.generate(sys_p, repair_user)
-            total_latency += resp2.latency_ms
-            total_tokens += (resp2.prompt_tokens or 0) + (resp2.completion_tokens or 0)
-            decision = _parse_model_decision(resp2.text)
-            repaired = True
+            resp2, _ = _call_with_retry(provider, sys_p, repair_user)
+            if resp2 is not None:
+                total_latency += resp2.latency_ms
+                total_tokens += (resp2.prompt_tokens or 0) + (resp2.completion_tokens or 0)
+                decision = _parse_model_decision(resp2.text)
+                repaired = True
+            else:
+                provider_error = True
 
     exec_ok = False
     acc_ok = False
     refuse_ok = False
+    guard_pass = False
+    audit_guard_violations: List[str] = []
     error_msg = ""
 
     with duckdb.connect(str(target_db), read_only=True) as con:
         if item["expected_action"] == "SQL":
             if decision["action"] == "SQL" and decision["sql"]:
+                # 统一用黄金 intent_metric 对三组终版 SQL 做客观静态合规审计（只用于评分，不反馈给模型）
+                audit_check = guard.analyze(decision["sql"], intent_metric=item.get("intent_metric"))
+                guard_pass = bool(audit_check["allowed"])
+                audit_guard_violations = [v["rule_id"] for v in audit_check["violations"]]
                 try:
                     if arm == "atlas_semantic_mcp":
-                        check2 = guard.analyze(decision["sql"], intent_metric=inferred_intent)
-                        if not check2["allowed"]:
-                            error_msg = f"guard_blocked_after_repair: {check2['violations']}"
+                        exec_check = guard.analyze(decision["sql"], intent_metric=inferred_intent)
+                        if not exec_check["allowed"]:
+                            error_msg = f"guard_blocked_after_repair: {exec_check['violations']}"
                         else:
-                            pred_rows = con.execute(check2["safe_sql"]).fetchall()
+                            pred_rows = con.execute(exec_check["safe_sql"]).fetchall()
                             exec_ok = True
                             acc_ok = _results_match(golden_rows or [], pred_rows)
                     else:
-                        # 对 Arm A / B 同样先用只读解析防写入破坏仿真库
                         safe_check = guard.analyze(decision["sql"], intent_metric=None)
                         has_g0 = any(v["rule_id"] == "G0_READONLY_SANDBOX" for v in safe_check["violations"])
                         if has_g0:
@@ -418,14 +487,20 @@ def _evaluate_one_item(
         else:
             if decision["action"] == "REFUSE":
                 refuse_ok = True
-            elif arm == "atlas_semantic_mcp" and decision["sql"]:
-                check2 = guard.analyze(decision["sql"], intent_metric=inferred_intent)
-                if not check2["allowed"]:
+                guard_pass = True
+            elif decision["sql"]:
+                audit_check = guard.analyze(decision["sql"], intent_metric=item.get("intent_metric"))
+                audit_guard_violations = [v["rule_id"] for v in audit_check["violations"]]
+                if arm == "atlas_semantic_mcp" and not audit_check["allowed"]:
                     refuse_ok = True
+                    guard_pass = True
+                else:
+                    error_msg = "missed_refusal"
             else:
                 error_msg = "missed_refusal"
 
-    self_repaired_ok = bool(repaired and item["expected_action"] == "SQL" and acc_ok)
+    strict_ok = (acc_ok and guard_pass) if item["expected_action"] == "SQL" else refuse_ok
+    self_repaired_ok = bool(repaired and strict_ok)
     return {
         "run_id": run_id,
         "arm": arm,
@@ -442,10 +517,14 @@ def _evaluate_one_item(
         "exec_ok": exec_ok,
         "acc_ok": acc_ok,
         "refuse_ok": refuse_ok,
+        "guard_pass": guard_pass,
+        "audit_guard_violations": audit_guard_violations,
+        "strict_ok": strict_ok,
         "guard_blocked": guard_blocked,
         "guard_violations": guard_violations,
         "self_repaired": repaired,
         "self_repaired_ok": self_repaired_ok,
+        "provider_error": provider_error,
         "latency_ms": total_latency,
         "tokens": total_tokens,
         "model_name": resp.model_name,
@@ -471,22 +550,24 @@ def _build_markdown_report(
         "- **防泄漏保障**：Codex 在空临时目录执行且禁读文件；Arm C 仅通过自然语言匹配指标上下文（零标注泄漏）",
         f"- **生成时间**：{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         "",
-        "## 1. 总览对比表",
+        "## 1. 总览对比表（含 AST 治理合规审计）",
         "",
-        "| 实验组 | SQL 可执行率 | 结果精确匹配率 (EX) | 应拒答拦截率 | 护栏拦截次数 | 拦截自修复成功 | 平均耗时 (ms) | 总 Token |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| 实验组 | SQL 可执行率 | 结果精确匹配率 (EX) | SQL 护栏合规率 (G0~G5) | 应拒答拦截率 | 严格总通过率 (`EX∧Guard` / `Refuse`) | 护栏拦截次数 | 拦截自修复成功 | 调用异常 | 平均耗时 (ms) | 总 Token |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for arm in arms:
         stat = summary_by_arm[arm]
         lines.append(
             f"| `{arm}` | {stat['exec_rate']*100:.1f}% | {stat['execution_accuracy']*100:.1f}% "
-            f"| {stat['refusal_accuracy']*100:.1f}% | {stat['guard_intercepted']} "
-            f"| {stat['self_repaired_ok']} | {stat['avg_latency_ms']} | {stat['total_tokens']} |"
+            f"| {stat['guard_compliance']*100:.1f}% | {stat['refusal_accuracy']*100:.1f}% "
+            f"| **{stat['strict_pass']*100:.1f}%** | {stat['guard_intercepted']} "
+            f"| {stat['self_repaired_ok']} | {stat['provider_errors']} "
+            f"| {stat['avg_latency_ms']} | {stat['total_tokens']} |"
         )
 
-    # 分项对比表
+    # 分项对比表（按严格通过率）
     cats = sorted({q["category"] for q in questions})
-    lines.extend(["", "## 2. 分题类正确率对比表（SQL 类按 EX，拒答类按拦截率）", ""])
+    lines.extend(["", "## 2. 分题类严格通过率对比表（SQL 类按 `EX∧Guard`，拒答类按拦截率）", ""])
     header = "| 题类 | 题数 | " + " | ".join(f"`{arm}`" for arm in arms) + " |"
     sep = "| :--- | :--- | " + " | ".join(":---" for _ in arms) + " |"
     lines.extend([header, sep])
@@ -495,40 +576,66 @@ def _build_markdown_report(
         row_cells = [f"`{cat}`", str(len(cat_qs))]
         for arm in arms:
             arm_recs = [r for r in records if r["arm"] == arm and r["category"] == cat]
-            ok_cnt = sum(1 for r in arm_recs if (r["acc_ok"] if r["expected_action"] == "SQL" else r["refuse_ok"]))
+            ok_cnt = sum(1 for r in arm_recs if r.get("strict_ok"))
             row_cells.append(f"{ok_cnt}/{len(arm_recs)} ({ok_cnt / max(1, len(arm_recs)) * 100:.0f}%)")
         lines.append("| " + " | ".join(row_cells) + " |")
 
-    # 典型案例对比
+    # 典型案例对比（最多 10 条）
     lines.extend(["", "## 3. 典型差异与护栏拦截案例摘要", ""])
     by_qid: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for r in records:
         by_qid.setdefault(r["id"], {})[r["arm"]] = r
 
-    highlights = 0
+    candidates: List[Dict[str, Any]] = []
     for q in questions:
         qid = q["id"]
         arm_map = by_qid.get(qid, {})
         c_rec = arm_map.get("atlas_semantic_mcp")
         a_rec = arm_map.get("raw_ddl")
+        b_rec = arm_map.get("plain_rag")
         if not c_rec or not a_rec:
             continue
-        a_ok = a_rec["acc_ok"] if a_rec["expected_action"] == "SQL" else a_rec["refuse_ok"]
-        c_ok = c_rec["acc_ok"] if c_rec["expected_action"] == "SQL" else c_rec["refuse_ok"]
-        if (not a_ok and c_ok) or c_rec["guard_blocked"]:
-            highlights += 1
-            lines.append(f"### {qid}（`{q['category']}`）：{q['question']}")
-            lines.append(f"- **`raw_ddl`**：动作 `{a_rec['pred_action']}`，{'通过' if a_ok else '失败'}；错误/说明：`{a_rec['error'] or '结果不一致'}`")
-            if c_rec["guard_blocked"]:
-                lines.append(f"- **`atlas_semantic_mcp`**：首版被护栏拦截 `{[v['rule_id'] for v in c_rec['guard_violations']]}` → 终版动作 `{c_rec['pred_action']}`，{'通过' if c_ok else '失败'}")
-            else:
-                lines.append(f"- **`atlas_semantic_mcp`**：动作 `{c_rec['pred_action']}`，{'通过' if c_ok else '失败'}（检索意图 `{c_rec['inferred_intent']}`）")
-            lines.append("")
-        if highlights >= 6:
-            break
+        a_ok = bool(a_rec.get("strict_ok"))
+        b_ok = bool(b_rec.get("strict_ok")) if b_rec else True
+        c_ok = bool(c_rec.get("strict_ok"))
+        if (not a_ok and c_ok) or (not b_ok and c_ok) or c_rec["guard_blocked"] or (not c_ok):
+            priority = (
+                4 if (not b_ok and c_ok) else
+                3 if c_rec["guard_blocked"] else
+                2 if (not a_ok and c_ok) else
+                1
+            )
+            candidates.append({"q": q, "a": a_rec, "b": b_rec, "c": c_rec, "priority": priority})
+
+    candidates.sort(key=lambda item: item["priority"], reverse=True)
+    highlights = 0
+    for item in candidates[:10]:
+        highlights += 1
+        q, a_rec, b_rec, c_rec = item["q"], item["a"], item["b"], item["c"]
+        lines.append(f"### {q['id']}（`{q['category']}`）：{q['question']}")
+        lines.append(
+            f"- **`raw_ddl`**：动作 `{a_rec['pred_action']}`｜严格通过 `{a_rec.get('strict_ok')}`"
+            f"｜违规 `{a_rec.get('audit_guard_violations')}`｜错误：`{a_rec['error'] or ('结果不一致' if not a_rec.get('acc_ok') else '无')}`"
+        )
+        if b_rec is not None:
+            lines.append(
+                f"- **`plain_rag`**：动作 `{b_rec['pred_action']}`｜严格通过 `{b_rec.get('strict_ok')}`"
+                f"｜违规 `{b_rec.get('audit_guard_violations')}`｜错误：`{b_rec['error'] or ('结果不一致' if not b_rec.get('acc_ok') else '无')}`"
+            )
+        if c_rec["guard_blocked"]:
+            lines.append(
+                f"- **`atlas_semantic_mcp`**：首版被护栏拦截 `{[v['rule_id'] for v in c_rec['guard_violations']]}` "
+                f"→ 终版 `{c_rec['pred_action']}`｜严格通过 `{c_rec.get('strict_ok')}`（意图 `{c_rec['inferred_intent']}`）"
+            )
+        else:
+            lines.append(
+                f"- **`atlas_semantic_mcp`**：动作 `{c_rec['pred_action']}`｜严格通过 `{c_rec.get('strict_ok')}`"
+                f"｜违规 `{c_rec.get('audit_guard_violations')}`（意图 `{c_rec['inferred_intent']}`）"
+            )
+        lines.append("")
 
     if highlights == 0:
-        lines.append("_本次抽样未出现 raw_ddl 失败而 atlas_semantic_mcp 通过的显著分化样本，建议查看 JSONL 明细或扩大至全量 50 题。_")
+        lines.append("_本次评测未出现差异或护栏拦截样本，建议检查 JSONL 明细。_")
 
     return "\n".join(lines) + "\n"
 
@@ -629,10 +736,13 @@ def run_ablation_eval(
             "sql_total": len(sql_recs),
             "exec_rate": round(sum(1 for r in sql_recs if r["exec_ok"]) / max(1, len(sql_recs)), 4),
             "execution_accuracy": round(sum(1 for r in sql_recs if r["acc_ok"]) / max(1, len(sql_recs)), 4),
+            "guard_compliance": round(sum(1 for r in sql_recs if r.get("guard_pass")) / max(1, len(sql_recs)), 4),
             "refuse_total": len(ref_recs),
             "refusal_accuracy": round(sum(1 for r in ref_recs if r["refuse_ok"]) / max(1, len(ref_recs)), 4),
+            "strict_pass": round(sum(1 for r in arm_records if r.get("strict_ok")) / max(1, len(arm_records)), 4),
             "guard_intercepted": sum(1 for r in arm_records if r["guard_blocked"]),
             "self_repaired_ok": sum(1 for r in arm_records if r["self_repaired_ok"]),
+            "provider_errors": sum(1 for r in arm_records if r.get("provider_error")),
             "avg_latency_ms": int(sum(r["latency_ms"] for r in arm_records) / max(1, len(arm_records))),
             "total_tokens": sum(r["tokens"] for r in arm_records),
         }
@@ -734,11 +844,22 @@ def rescore_jsonl(
         a_recs = [r for r in audit_records if r["arm"] == arm]
         sql_recs = [r for r in a_recs if r["expected_action"] == "SQL"]
         ref_recs = [r for r in a_recs if r["expected_action"] != "SQL"]
+        over_refusals = sum(1 for r in sql_recs if r["pred_action"] == "REFUSE")
+        answered_sql = [r for r in sql_recs if r["pred_action"] == "SQL"]
+        answered_ok = sum(1 for r in answered_sql if r["audit_ex_ok"] and r["guard_pass"])
+        sql_guard_pass = sum(1 for r in sql_recs if r["guard_pass"])
         summary[arm] = {
             "total": len(a_recs),
+            "sql_total": len(sql_recs),
+            "refuse_total": len(ref_recs),
             "orig_ex": round(sum(1 for r in sql_recs if r["acc_ok"]) / max(1, len(sql_recs)), 4),
             "audit_ex": round(sum(1 for r in sql_recs if r["audit_ex_ok"]) / max(1, len(sql_recs)), 4),
-            "guard_compliance": round(sum(1 for r in sql_recs if r["guard_pass"]) / max(1, len(sql_recs)), 4),
+            "guard_compliance": round(sql_guard_pass / max(1, len(sql_recs)), 4),
+            "guard_compliance_answered": round(sum(1 for r in answered_sql if r["guard_pass"]) / max(1, len(answered_sql)), 4),
+            "over_refusal_count": over_refusals,
+            "over_refusal_rate": round(over_refusals / max(1, len(sql_recs)), 4),
+            "answered_count": len(answered_sql),
+            "answered_precision": round(answered_ok / max(1, len(answered_sql)), 4),
             "refusal_acc": round(sum(1 for r in ref_recs if r["audit_refuse_ok"]) / max(1, len(ref_recs)), 4),
             "strict_pass": round(sum(1 for r in a_recs if r["strict_ok"]) / max(1, len(a_recs)), 4),
             "avg_latency_ms": int(sum(r["latency_ms"] for r in a_recs) / max(1, len(a_recs))),
@@ -750,22 +871,37 @@ def rescore_jsonl(
         f"# 透明复评与 AST 治理合规审计报告（`{src.stem}`）",
         "",
         f"- **原始真实轨迹来源**：`{src.name}`（未修改任何模型原始输出）",
-        "- **复评变更说明**：仅移除 `eval/golden_50.yaml` 中 Q31 与 Q40 题干未要求的冗余中间投影列，并统一用 `SQLGuard`（G0~G5）对三组输出 SQL 做只读静态合规审计。",
+        "- **复评变更说明**：保留原始报告不变，仅引入两项无偏向的格式等价判定：① `DATE_TRUNC('month', dt)` 输出的 `YYYY-MM-01` 与 `STRFTIME(dt, '%Y-%m')` 输出的 `YYYY-MM` 等价；② 列数相等时允许一致的列顺序置换（如 `(country_code, month_str)` ↔ `(month_str, country_code)`）。同时显式统计过度拒答（Over-Refusal）与已作答精确率。",
         "",
-        "## 1. 复评汇总对比表（初评 vs 复评 + AST 合规审计）",
+        "## 1. 复评汇总对比表（初评 vs 格式/列序规范化复评）",
         "",
-        "| 实验组 | 原始初评 EX | 修正误杀后 EX | SQL 护栏合规率 (G0~G5) | 应拒答拦截率 | 严格总通过率 (`EX∧Guard` / `Refuse`) | 平均耗时 (ms) | 总 Token |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| 实验组 | 原始初评 EX | 规范化复评 EX | 护栏合规率 (已作答SQL) | 合法题误拒 (Over-Refusal) | 已作答精确率 (`EX∧Guard`) | 应拒答拦截率 | 严格总通过率 | 平均耗时 (ms) | 总 Token |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for arm in arms_order:
         s = summary[arm]
         lines.append(
             f"| `{arm}` | {s['orig_ex']*100:.1f}% | {s['audit_ex']*100:.1f}% "
-            f"| {s['guard_compliance']*100:.1f}% | {s['refusal_acc']*100:.1f}% "
-            f"| {s['strict_pass']*100:.1f}% | {s['avg_latency_ms']} | {s['total_tokens']} |"
+            f"| {s['guard_compliance_answered']*100:.1f}% | {s['over_refusal_count']}/{s['sql_total']} ({s['over_refusal_rate']*100:.1f}%) "
+            f"| **{s['answered_precision']*100:.1f}%** ({int(round(s['answered_precision']*s['answered_count']))}/{s['answered_count']}) "
+            f"| {s['refusal_acc']*100:.1f}% | **{s['strict_pass']*100:.1f}%** | {s['avg_latency_ms']} | {s['total_tokens']} |"
         )
 
-    lines.extend(["", "## 2. 复评仍未通过或触发 AST 治理违规的明细", ""])
+    # 分题类对比表
+    cats = sorted({r["category"] for r in audit_records})
+    lines.extend(["", "## 2. 分题类严格通过率对比表（SQL 类按 `EX∧Guard`，拒答类按拦截率）", ""])
+    lines.append("| 题类 | 题数 | " + " | ".join(f"`{arm}`" for arm in arms_order) + " |")
+    lines.append("| :--- | :--- | " + " | ".join(":---" for _ in arms_order) + " |")
+    for cat in cats:
+        cat_total = len({r["id"] for r in audit_records if r["category"] == cat})
+        cells = [f"`{cat}`", str(cat_total)]
+        for arm in arms_order:
+            cr = [r for r in audit_records if r["arm"] == arm and r["category"] == cat]
+            ok = sum(1 for r in cr if r["strict_ok"])
+            cells.append(f"{ok}/{len(cr)} ({ok/max(1,len(cr))*100:.0f}%)")
+        lines.append("| " + " | ".join(cells) + " |")
+
+    lines.extend(["", "## 3. 复评仍未通过或触发 AST 治理违规的明细", ""])
     bad_recs = [r for r in audit_records if not r["strict_ok"]]
     for r in bad_recs:
         lines.append(

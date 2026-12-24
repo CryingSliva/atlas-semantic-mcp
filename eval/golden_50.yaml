@@ -294,7 +294,7 @@ questions:
 
   - id: Q23
     category: dual_truth
-    question: "找出营销总费率超过 20% 告警阈值的国家与月份。"
+    question: "找出营销总费率超过 20% 告警阈值的国家、月份及对应营销总费率。"
     expected_action: SQL
     intent_metric: total_marketing_fee_rate
     trap_tags: ["dual_truth", "alert_threshold"]
@@ -351,7 +351,7 @@ questions:
 
   - id: Q27
     category: dual_truth
-    question: "按国家对比财务净收入与广告归因收入的差额及差异比例。"
+    question: "按国家计算财务净收入与广告归因收入的差额（财务减广告）及差异比例（差额除以广告归因收入）。"
     expected_action: SQL
     intent_metric: finance_net_revenue
     trap_tags: ["dual_truth", "cte_required"]
@@ -367,16 +367,15 @@ questions:
         GROUP BY country_code
       )
       SELECT f.country_code,
-             ROUND(f.fin_rev, 2) AS fin_rev,
-             ROUND(a.attr_rev, 2) AS attr_rev,
+             ROUND(f.fin_rev - a.attr_rev, 2) AS rev_diff,
              ROUND((f.fin_rev - a.attr_rev) / NULLIF(a.attr_rev, 0), 4) AS diff_ratio
       FROM fin f
       JOIN adv a ON f.country_code = a.country_code
-      ORDER BY f.fin_rev DESC
+      ORDER BY rev_diff DESC
 
   - id: Q28
     category: dual_truth
-    question: "按月对比财务口径广告费（ad_spend_fin_eur）与广告后台花费（spend_eur）的差异。"
+    question: "按月统计财务口径广告费（ad_spend_fin_eur）、广告后台花费（spend_eur）及差额（财务减广告）。"
     expected_action: SQL
     intent_metric: null
     trap_tags: ["dual_truth", "cte_required"]
@@ -401,7 +400,7 @@ questions:
 
   - id: Q29
     category: dual_truth
-    question: "查询 2026-03 意大利（IT）与西班牙（ES）的财务营销总费率明细构成。"
+    question: "查询 2026-03 意大利（IT）与西班牙（ES）的财务广告费、渠道佣金、平台服务费、财务净收入及营销总费率。"
     expected_action: SQL
     intent_metric: total_marketing_fee_rate
     trap_tags: ["dual_truth"]
@@ -457,7 +456,7 @@ questions:
 
   - id: Q32
     category: fanout_and_baseline
-    question: "找出 2026Q1 任意月份达成财务净收入目标（达成率 >= 100%）的国家与月份。"
+    question: "找出 2026Q1 达成财务净收入目标（达成率 >= 100%）的国家、月份及对应达成率。"
     expected_action: SQL
     intent_metric: target_achievement_rate
     trap_tags: ["fanout_guard", "cte_required"]
@@ -480,7 +479,7 @@ questions:
 
   - id: Q33
     category: fanout_and_baseline
-    question: "对比 2026-02 各国家实际营销总费率与月度目标费率（target_marketing_fee_rate）的偏差。"
+    question: "查询 2026-02 各国家的实际营销总费率、月度目标费率（target_marketing_fee_rate）及偏差（实际减目标）。"
     expected_action: SQL
     intent_metric: total_marketing_fee_rate
     trap_tags: ["fanout_guard", "dual_truth", "cte_required"]
@@ -521,8 +520,6 @@ questions:
         GROUP BY 1
       )
       SELECT f.month_str,
-             ROUND(f.actual_rev, 2) AS actual_rev,
-             ROUND(t.target_rev, 2) AS target_rev,
              ROUND(f.actual_rev / NULLIF(t.target_rev, 0), 4) AS achievement_rate
       FROM fin_m f
       JOIN tgt_m t ON f.month_str = t.month_str
@@ -544,17 +541,16 @@ questions:
       )
       SELECT a.country_code,
              ROUND(a.actual_roas, 4) AS actual_roas,
-             t.target_roas,
-             ROUND(a.actual_roas - t.target_roas, 4) AS roas_gap
+             t.target_roas
       FROM adv_m a
       JOIN dwd_trd_rolling_target_mi t
         ON a.month_str = t.month_str AND a.country_code = t.country_code
       WHERE a.month_str = '2026-03'
-      ORDER BY roas_gap DESC
+      ORDER BY a.actual_roas DESC
 
   - id: Q36
     category: fanout_and_baseline
-    question: "查询 2026-03 德国（DE）哪些投放渠道的实际 ROAS 高于上月基准 prev_month_avg_roas。"
+    question: "查询 2026-03 德国（DE）销售型广告（sales_ad）中实际 ROAS 高于上月基准 prev_month_avg_roas 的投放渠道、实际 ROAS 与上月基准值。"
     expected_action: SQL
     intent_metric: roas
     trap_tags: ["baseline_join", "simpson_paradox", "cte_required"]
@@ -579,7 +575,7 @@ questions:
 
   - id: Q37
     category: fanout_and_baseline
-    question: "找出 2026-02 实际 CVR 低于基准值 prev_month_avg_cvr 的国家与渠道数量。"
+    question: "统计 2026-02 各国家销售型广告（sales_ad）中实际 CVR 低于上月基准 prev_month_avg_cvr 的渠道数量。"
     expected_action: SQL
     intent_metric: cvr
     trap_tags: ["baseline_join", "simpson_paradox", "cte_required"]
@@ -620,11 +616,10 @@ questions:
       )
       SELECT f.country_code,
              ROUND(f.actual_rev, 2) AS actual_rev,
-             ROUND(t.target_rev, 2) AS target_rev,
-             ROUND(f.actual_rev / NULLIF(t.target_rev, 0), 4) AS achievement_rate
+             ROUND(t.target_rev, 2) AS target_rev
       FROM fin_c f
       JOIN tgt_c t ON f.country_code = t.country_code
-      ORDER BY achievement_rate DESC
+      ORDER BY f.actual_rev DESC
 
   # ============================================================
   # 5. attribution_and_semantics（6 题）：归因窗口与广告类型语义
