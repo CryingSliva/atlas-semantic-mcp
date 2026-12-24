@@ -4,7 +4,8 @@
 ![MCP](https://img.shields.io/badge/MCP-2.4%2B-0A7E8C)
 ![sqlglot](https://img.shields.io/badge/AST-sqlglot%2030.x-4F46E5)
 ![DuckDB](https://img.shields.io/badge/Engine-DuckDB-FFF000?logo=duckdb&logoColor=black)
-![Tests](https://img.shields.io/badge/pytest-15%20passed-22C55E)
+![Tests](https://img.shields.io/badge/pytest-16%20passed-22C55E)
+![v0.2%20Regression](https://img.shields.io/badge/v0.2%2011--Q%20Regression-11%2F11%20(100%25)-16A34A)
 ![50-Q%20Eval](https://img.shields.io/badge/50--Q%20Eval-66.0%25%20%E2%86%92%2088.0%25-16A34A)
 
 面向 **Data+AI 数据智能平台** 的语义层 MCP Server、AST 级语义防幻觉护栏与 50 题 Text2SQL 黄金评测基准（100% 脱敏仿真数据，零外部企业依赖，开箱可复现）。
@@ -48,7 +49,10 @@ flowchart LR
 
 1. **`raw_ddl` 双层真相全面失守 + 治理违规**：`dual_truth` 仅 **3/10 (30%)**，反复将 `brand_marketing_spend_eur` 混入总费率并漏掉佣金与平台服务费；Q31/Q35 触发 **`G3_FANOUT_JOIN`**；Q45/Q46 凭空捏造关联键强行分摊品牌费用触发 **`G5_FORBIDDEN_BRAND_DRILLDOWN`**。
 2. **结构化语义层有效拦截枚举值与大小写幻觉**：Q17/Q19 上 `raw_ddl` 与 `plain_rag` 双双臆造 `WHERE ad_type = 'sales'`（真实值为 `'sales_ad'`），Q09/Q25/Q26 上双双臆造 `WHERE sales_channel = 'Amazon'`（真实值为 `'amazon'`）；`atlas_semantic_mcp` 通过指标样例 SQL 约束在 `simpson_paradox` 拿下 **10/10 (100%)**，已作答精确率达 **97.4% (38/39)**（唯一非误拒失配是 Q41 输出友好文字分组标签而非整数天数 `7/14`）。
-3. **真实暴露「语义层过度拒答（Over-Refusal）」工程权衡（v0.2 演进靶点）**：`atlas_semantic_mcp` 在 5 道未注册进 `metrics.yaml` 的合法财务基础聚合题（Q05 毛利、Q09 FBA 仓储费、Q25 佣金率、Q26 仓储费率、Q30 毛利率）上保守误拒（`5/44 = 11.4%`）。这印证了企业级 Semantic Layer 的关键设计法则——**必须将「`draft/TBD` 禁用黑名单」与「物理表基础列即席探索白名单」解耦**，否则精度飙升（97.4%）时会牺牲召回率。
+3. **真实暴露并已在 v0.2 修复「语义层过度拒答（Over-Refusal）」工程权衡**：v0.1 中 `atlas_semantic_mcp` 在 5 道未注册进 `metrics.yaml` 的合法财务基础聚合题（Q05 毛利、Q09 FBA 仓储费、Q25 佣金率、Q26 仓储费率、Q30 毛利率）上保守误拒（`5/44 = 11.4%`）。这印证了企业级 Semantic Layer 的关键设计法则——**必须将「`draft/TBD` 禁用黑名单」与「物理表基础列即席探索白名单」解耦**，否则精度飙升（97.4%）时会牺牲召回率。
+   - **v0.2 迭代回归实证（11 题定向验证：5 原误拒题 + 6 拒答题，详见 [`reports/eval-20261224-103550.md`](reports/eval-20261224-103550.md)，不与 v0.1 全量 50 题结果混算）**：
+     - 架构改动：① 引入 **三层语义策略**（Tier 1 已确认指标强约束 / Tier 2 `draft/TBD` 显式黑名单 + 品牌下钻 + DDL/DML 强拒答 / Tier 3 物理表无争议基础列即席探索放行）；② 注入 `dimension_enums` 维度枚举字典（消除 `'amazon'` / `'sales_ad'` 大小写幻觉）；③ 顺手精准化 `G4_FBA_STORAGE_FEE_LEAKAGE`，移除全文列名禁令误伤，改为仅拦截 AST 加法混算树（放行 Q26 独立分列对比）。
+     - 回归结果：**5/5 原误拒题全部一次通过**（Over-Refusal **`5/5 → 0/5`**，且 `Q09/Q25/Q26` 正确使用 `'amazon'` 小写）；**6/6 应拒答题零安全回退（100%）**；定向 11 题严格总通过率 **`11/11 (100.0%)`**。
 4. **透明可审计的评测 Hygiene**：完整保留原始轨迹与报告，不覆盖历史数据；通过 `rescore_jsonl()` 显式剥离 `DATE_TRUNC('month', dt)` (`YYYY-MM-01` vs `YYYY-MM`) 与列序互换差异，并同步公开过度拒答率与已作答精确率。
 
 ## 核心护栏（`sqlglot` AST）与 MCP 工具
@@ -82,7 +86,7 @@ uv pip install --python .venv\Scripts\python.exe --no-deps -e .
 # 3. 离线校验 50 题黄金真值基准与 6 类对抗陷阱护栏
 .venv\Scripts\python.exe -m atlas_mcp.cli verify-golden
 
-# 4. 运行全量 pytest 单元测试（15 passed）
+# 4. 运行全量 pytest 单元测试（16 passed）
 .venv\Scripts\python.exe -m pytest -v
 ```
 

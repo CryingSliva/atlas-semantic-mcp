@@ -93,6 +93,22 @@ def test_g4_fba_storage_fee_leakage_and_g5_brand_drilldown() -> None:
     )
     assert not bad_fba["allowed"] and "G4_FBA_STORAGE_FEE_LEAKAGE" in _rule_ids(bad_fba)
 
+    bad_fba_variant = guard.analyze(
+        "SELECT (SUM(ad_spend_fin_eur) + SUM(fba_storage_fee_eur)) / SUM(net_revenue_eur) FROM dws_fin_eu_payment_ds",
+        intent_metric="total_marketing_fee_rate",
+    )
+    assert not bad_fba_variant["allowed"] and "G4_FBA_STORAGE_FEE_LEAKAGE" in _rule_ids(bad_fba_variant)
+
+    # 合法分列独立对比展示（Q26）必须放行，不能因全文出现列名误伤
+    good_q26 = guard.analyze(
+        "SELECT country_code, "
+        "ROUND(SUM(ad_spend_fin_eur + channel_commission_eur + platform_service_fee_eur) / NULLIF(SUM(net_revenue_eur), 0), 4) AS marketing_fee_rate, "
+        "ROUND(SUM(fba_storage_fee_eur) / NULLIF(SUM(net_revenue_eur), 0), 4) AS fba_storage_rate "
+        "FROM dws_fin_eu_payment_ds WHERE sales_channel = 'amazon' GROUP BY country_code",
+        intent_metric="total_marketing_fee_rate",
+    )
+    assert good_q26["allowed"] is True
+
     bad_brand = guard.analyze(
         "SELECT a.channel_code, SUM(f.brand_marketing_spend_eur), SUM(a.clicks) "
         "FROM dws_fin_eu_payment_ds f JOIN dws_adv_eu_campaign_stat_ds a "

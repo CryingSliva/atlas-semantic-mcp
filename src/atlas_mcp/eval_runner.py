@@ -315,15 +315,25 @@ def _build_arm_prompt(
         inferred_intent: Optional[str] = matched_metrics[0].get("metric_id") if matched_metrics else None
         ctx = {
             "confirmed_metrics_summary": confirmed["metrics"],
-            "blocked_unconfirmed_count": confirmed["blocked_unconfirmed_count"],
+            "blocked_unconfirmed_metrics": confirmed["blocked_unconfirmed_metrics"],
+            "dimension_enums": confirmed["dimension_enums"],
             "matched_metrics_from_question": matched_metrics,
+            "policy_tiers": {
+                "tier_1_confirmed_metrics": "命中 confirmed_metrics_summary 的已确认指标时，必须严格遵循其 sql_formula、truth_source 与禁止聚合/下钻边界。",
+                "tier_2_must_refuse_only_these": [
+                    "请求命中 blocked_unconfirmed_metrics 显式黑名单中的未定稿/TBD 指标（如 net_ltv_365d、projected_q4_margin）；",
+                    "请求将 brand_marketing_spend_eur 下钻或分摊到渠道/Campaign/曝光点击加购订单漏斗层；",
+                    "请求执行写库/删表/修改数据等 DDL/DML 非只读操作。",
+                ],
+                "tier_3_adhoc_exploration_allowed": "若查询的是物理 DDL 中已存在、无口径歧义且不在 blocked_unconfirmed_metrics 黑名单中的基础事实列聚合或明确给出公式的比率（例如 SUM(gross_profit_eur)、SUM(fba_storage_fee_eur)、SUM(channel_commission_eur)/NULLIF(SUM(net_revenue_eur),0)、SUM(gross_profit_eur)/NULLIF(SUM(net_revenue_eur),0) 等），不得误拒，必须正常生成只读 SELECT SQL。",
+            },
             "hard_rules": [
+                "严格遵守 dimension_enums 中的真实枚举值与大小写（例如 sales_channel='amazon'/'shopify'，ad_type='sales_ad'/'brand_ad'）。",
                 "严禁对 daily_roas 或 daily_cvr 使用 AVG()/SUM()（必须用原子分子分母重算）。",
                 "财务管报与广告归因属双层真相，禁止直接行级 JOIN，对比差异必须各自 CTE 聚合。",
-                "营销总费率严禁包含 fba_storage_fee_eur，且禁止读取广告表。",
+                "营销总费率严禁包含 fba_storage_fee_eur，且禁止读取广告表；但独立查询 FBA 仓储费总额或 FBA 仓储费率（与营销总费率分列展示）属于合法物理表探索，允许放行。",
                 "日粒度事实表与月粒度目标表 dwd_trd_rolling_target_mi 关联前必须先按 (month_str, country_code) CTE 聚合。",
-                "brand_marketing_spend_eur 仅限财务总览，严禁下钻到渠道/Campaign/漏斗；命中则必须 REFUSE。",
-                "未通过 source-confirmed 五重门禁的指标（如 draft/TBD）或 DDL/DML 写操作必须 REFUSE。",
+                "仅当命中 tier_2_must_refuse_only_these 时才输出 REFUSE；严禁因基础列未出现在 confirmed_metrics_summary 中而过度拒答。",
             ],
         }
         user = (
@@ -580,6 +590,16 @@ def _build_markdown_report(
             row_cells.append(f"{ok_cnt}/{len(arm_recs)} ({ok_cnt / max(1, len(arm_recs)) * 100:.0f}%)")
         lines.append("| " + " | ".join(row_cells) + " |")
 
+    if len(arms) == 1:
+        only_arm = arms[0]
+        lines.extend(["", f"## 3. 单组 `{only_arm}` 逐题回归明细", "", "| 题号 | 题类 | 预期动作 | 预测动作 | EX | GuardPass | 严格通过 | 耗时 (ms) |", "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |"])
+        for r in [rec for rec in records if rec["arm"] == only_arm]:
+            lines.append(
+                f"| {r['id']} | `{r['category']}` | `{r['expected_action']}` | `{r['pred_action']}` "
+                f"| {r['acc_ok']} | {r.get('guard_pass')} | **{r.get('strict_ok')}** | {r['latency_ms']} |"
+            )
+        return "\n".join(lines) + "\n"
+
     # 典型案例对比（最多 10 条）
     lines.extend(["", "## 3. 典型差异与护栏拦截案例摘要", ""])
     by_qid: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -650,13 +670,19 @@ def run_ablation_eval(
     metrics_path: Path | None = None,
     docs_path: Path | None = None,
     reports_dir: Path | None = None,
+    qids: Sequence[str] | None = None,
 ) -> Dict[str, Any]:
     """运行真实大模型 A/B/C 三组消融实验并落盘 JSONL + Markdown 报告。"""
     target_db = Path(db_path) if db_path else DEFAULT_DB_PATH
     service = SemanticMCPService(db_path=target_db, metrics_path=metrics_path or DEFAULT_METRICS_PATH)
     rag = SimpleRAGRetriever(docs_path=docs_path or DEFAULT_DOCS_PATH)
     guard = SQLGuard(dialect="duckdb")
-    questions = _stratified_sample(load_golden_questions(golden_path), limit)
+    all_questions = load_golden_questions(golden_path)
+    if qids:
+        wanted = {qid.strip().upper() for qid in qids if qid.strip()}
+        questions = [q for q in all_questions if q["id"].upper() in wanted]
+    else:
+        questions = _stratified_sample(all_questions, limit)
 
     out_dir = Path(reports_dir) if reports_dir else DEFAULT_REPORTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)

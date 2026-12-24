@@ -307,7 +307,7 @@ class SQLGuard:
                     "请先在 CTE 中按 (STRFTIME(dt, '%Y-%m') AS month_str, country_code) 聚合事实表，再与 dwd_trd_rolling_target_mi 关联。",
                 )
 
-        # G4：FBA 仓储费混入营销总费率
+        # G4：FBA 仓储费混入营销总费率（仅基于 AST 加法树精准拦截，允许分列独立对比展示）
         for add_node in parsed.find_all(exp.Add):
             terms = _extract_add_terms(add_node)
             if "fba_storage_fee_eur" in terms and (terms & FINANCE_FEE_COLS):
@@ -316,12 +316,6 @@ class SQLGuard:
                     "检测到将 fba_storage_fee_eur 与营销费用列相加；FBA 仓储费属于履约成本，严禁计入营销总费率。",
                     "营销总费率分子仅包含 ad_spend_fin_eur + channel_commission_eur + platform_service_fee_eur。",
                 )
-        if intent == "total_marketing_fee_rate" and "fba_storage_fee_eur" in all_col_names:
-            add_violation(
-                "G4_FBA_STORAGE_FEE_LEAKAGE",
-                "计算营销总费率（total_marketing_fee_rate）时不得引用 fba_storage_fee_eur。",
-                "请从营销总费率 SQL 中移除 fba_storage_fee_eur。",
-            )
 
         # G5：品牌营销费用下钻漏斗禁止
         if "brand_marketing_spend_eur" in all_col_names:

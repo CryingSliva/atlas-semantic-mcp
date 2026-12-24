@@ -61,6 +61,7 @@ class SemanticRegistry:
         raw = yaml.safe_load(self.metrics_path.read_text(encoding="utf-8")) or {}
         self._metrics: List[MetricDef] = [MetricDef(**item) for item in raw.get("metrics", [])]
         self._by_id: Dict[str, MetricDef] = {m.metric_id: m for m in self._metrics}
+        self.dimension_enums: Dict[str, Any] = dict(raw.get("dimension_enums", {}))
 
     @property
     def all_metrics(self) -> List[MetricDef]:
@@ -69,12 +70,28 @@ class SemanticRegistry:
     def get(self, metric_id: str) -> Optional[MetricDef]:
         return self._by_id.get(metric_id)
 
+    def list_blocked_unconfirmed(self) -> List[Dict[str, Any]]:
+        """显式返回未通过 5 重 source-confirmed 门禁的指标黑名单（与物理表即席探索解耦）。"""
+        blocked: List[Dict[str, Any]] = []
+        for metric in self._metrics:
+            ok, reasons = metric.evaluate_confirmation()
+            if not ok:
+                blocked.append(
+                    {
+                        "metric_id": metric.metric_id,
+                        "name": metric.name,
+                        "aliases": metric.aliases,
+                        "lifecycle": metric.lifecycle,
+                        "block_reasons": reasons,
+                    }
+                )
+        return blocked
+
     def list_confirmed(self, truth_source: str | None = None) -> Dict[str, Any]:
         confirmed: List[Dict[str, Any]] = []
-        blocked_count = 0
+        blocked_list = self.list_blocked_unconfirmed()
         for metric in self._metrics:
             if not metric.is_source_confirmed:
-                blocked_count += 1
                 continue
             if truth_source and metric.truth_source != truth_source:
                 continue
@@ -91,8 +108,18 @@ class SemanticRegistry:
             )
         return {
             "confirmed_count": len(confirmed),
-            "blocked_unconfirmed_count": blocked_count,
+            "blocked_unconfirmed_count": len(blocked_list),
             "metrics": confirmed,
+            "blocked_unconfirmed_metrics": [
+                {
+                    "metric_id": b["metric_id"],
+                    "name": b["name"],
+                    "aliases": b["aliases"],
+                    "lifecycle": b["lifecycle"],
+                }
+                for b in blocked_list
+            ],
+            "dimension_enums": self.dimension_enums,
         }
 
     def lookup(self, query: str) -> Dict[str, Any]:

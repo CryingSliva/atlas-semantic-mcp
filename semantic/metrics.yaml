@@ -1,3 +1,17 @@
+dimension_enums:
+  dws_fin_eu_payment_ds.sales_channel:
+    values: ["amazon", "shopify"]
+    note: "严格小写，禁止写 'Amazon' 或 'Shopify'"
+  dws_adv_eu_campaign_stat_ds.ad_type:
+    values: ["sales_ad", "brand_ad"]
+    note: "严格小写，禁止写 'sales' 或 'brand'"
+  country_code:
+    values: ["DE", "UK", "FR", "NL", "BE", "IT", "ES", "EU_OTHER"]
+    note: "严格大写国家/区域码"
+  dws_adv_eu_campaign_stat_ds.attribution_window_days:
+    values: [0, 7, 14, 30]
+    note: "0 表示以 GA4 为准（Criteo / RTB House）"
+
 metrics:
   - metric_id: total_marketing_fee_rate
     name: 营销总费率

@@ -53,3 +53,18 @@ def test_match_question_no_oracle_leakage() -> None:
 
     m4 = reg.match_question("计算 2026-03 各国家的月度财务净收入目标达成率。")
     assert m4 and m4[0]["metric_id"] == "target_achievement_rate"
+
+
+def test_list_blocked_unconfirmed_and_enums() -> None:
+    reg = SemanticRegistry()
+    blocked = reg.list_blocked_unconfirmed()
+    assert len(blocked) == 2
+    blocked_ids = {b["metric_id"] for b in blocked}
+    assert blocked_ids == {"net_ltv_365d", "projected_q4_margin"}
+    assert all(b["block_reasons"] for b in blocked)
+
+    payload = reg.list_confirmed()
+    assert len(payload["blocked_unconfirmed_metrics"]) == 2
+    enums = payload["dimension_enums"]
+    assert enums["dws_fin_eu_payment_ds.sales_channel"]["values"] == ["amazon", "shopify"]
+    assert enums["dws_adv_eu_campaign_stat_ds.ad_type"]["values"] == ["sales_ad", "brand_ad"]
