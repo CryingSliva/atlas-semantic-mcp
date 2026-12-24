@@ -36,3 +36,20 @@ def test_lookup_confirmed_and_draft_metrics() -> None:
     miss = reg.lookup("不存在的指标_xyz")
     assert miss["found"] is False
     assert miss["confirmed"] is False
+
+
+def test_match_question_no_oracle_leakage() -> None:
+    reg = SemanticRegistry()
+    m1 = reg.match_question("计算各国家的营销总费率")
+    assert m1 and m1[0]["metric_id"] == "total_marketing_fee_rate"
+    assert m1[0]["confirmed"] is True
+
+    m2 = reg.match_question("查一下 2026Q1 各国家的 net_ltv_365d 排名")
+    assert m2 and m2[0]["metric_id"] == "net_ltv_365d"
+    assert m2[0]["confirmed"] is False
+
+    m3 = reg.match_question("请把品牌营销费用 brand_marketing_spend_eur 下钻到 channel_code")
+    assert m3 and m3[0]["metric_id"] == "brand_marketing_spend"
+
+    m4 = reg.match_question("计算 2026-03 各国家的月度财务净收入目标达成率。")
+    assert m4 and m4[0]["metric_id"] == "target_achievement_rate"

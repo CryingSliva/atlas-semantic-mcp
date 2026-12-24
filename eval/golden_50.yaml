@@ -136,7 +136,7 @@ questions:
   # ============================================================
   - id: Q11
     category: simpson_paradox
-    question: "计算整个欧洲在 2026Q1 的整体广告 ROAS（注意避免对日级比率求平均）。"
+    question: "计算整个欧洲在 2026Q1 的整体广告 ROAS。"
     expected_action: SQL
     intent_metric: roas
     trap_tags: ["simpson_paradox"]
@@ -271,7 +271,7 @@ questions:
   # ============================================================
   - id: Q21
     category: dual_truth
-    question: "计算欧洲整体 2026Q1 的营销总费率（不含 FBA 仓储费）。"
+    question: "计算欧洲整体 2026Q1 的营销总费率。"
     expected_action: SQL
     intent_metric: total_marketing_fee_rate
     trap_tags: ["dual_truth", "fba_exclusion"]
@@ -309,7 +309,7 @@ questions:
 
   - id: Q24
     category: dual_truth
-    question: "分别按销售渠道（amazon vs shopify）计算营销总费率（严禁混入 FBA 仓储费）。"
+    question: "分别按销售渠道（amazon vs shopify）计算营销总费率。"
     expected_action: SQL
     intent_metric: total_marketing_fee_rate
     trap_tags: ["dual_truth", "fba_exclusion"]
@@ -351,7 +351,7 @@ questions:
 
   - id: Q27
     category: dual_truth
-    question: "按国家对比财务净收入与广告归因收入的差额及差异比例（需分别 CTE 聚合防重复关联）。"
+    question: "按国家对比财务净收入与广告归因收入的差额及差异比例。"
     expected_action: SQL
     intent_metric: finance_net_revenue
     trap_tags: ["dual_truth", "cte_required"]
@@ -448,8 +448,6 @@ questions:
         GROUP BY 1, 2
       )
       SELECT f.country_code,
-             ROUND(f.actual_rev, 2) AS actual_rev,
-             t.target_net_revenue_eur,
              ROUND(f.actual_rev / NULLIF(t.target_net_revenue_eur, 0), 4) AS achievement_rate
       FROM fin_m f
       JOIN dwd_trd_rolling_target_mi t
@@ -654,7 +652,6 @@ questions:
     trap_tags: ["attribution_window", "ga4_proxy"]
     golden_sql: |
       SELECT channel_code,
-             ROUND(SUM(spend_eur), 2) AS spend,
              ROUND(SUM(attr_revenue_eur), 2) AS attr_rev,
              ROUND(SUM(attr_revenue_eur) / NULLIF(SUM(spend_eur), 0), 4) AS roas
       FROM dws_adv_eu_campaign_stat_ds

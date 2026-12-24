@@ -31,6 +31,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_eval.add_argument("--provider", choices=("openai", "codex"), default="openai")
     p_eval.add_argument("--arms", default="raw_ddl,plain_rag,atlas_semantic_mcp")
     p_eval.add_argument("--limit", type=int, default=50)
+    p_eval.add_argument("--workers", type=int, default=1)
 
     sub.add_parser("serve-mcp", help="以 stdio 模式启动 Atlas-Semantic-MCP Server")
 
@@ -49,7 +50,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "run-eval":
         provider = build_provider(args.provider)
         arms = [a.strip() for a in args.arms.split(",") if a.strip()]
-        result = run_ablation_eval(provider=provider, arms=arms, limit=args.limit)
+        result = run_ablation_eval(provider=provider, arms=arms, limit=args.limit, workers=args.workers)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 

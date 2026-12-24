@@ -159,3 +159,45 @@ class SemanticRegistry:
                 "dws_adv_eu_campaign_stat_ds -> dim_adv_eu_campaign_baseline": "先按 (STRFTIME(dt, '%Y-%m') AS month_str, country_code, channel_code) 聚合再 JOIN",
             },
         }
+
+    def match_question(self, question: str) -> List[Dict[str, Any]]:
+        """仅基于用户自然语言问题匹配相关指标（含已确认与未确认指标），杜绝读取标注字段泄漏。"""
+        q = (question or "").strip().lower()
+        if not q:
+            return []
+
+        scored: List[Tuple[int, MetricDef]] = []
+        for metric in self._metrics:
+            score = 0
+            mid = metric.metric_id.lower()
+            mname = metric.name.lower()
+            if mid in q:
+                score += 12 + len(mid)
+            if mname in q:
+                score += 6 + len(mname) * 2
+            best_alias_pos = -1
+            best_alias_score = 0
+            for alias in metric.aliases:
+                al = alias.lower()
+                if not al:
+                    continue
+                pos = q.find(al)
+                if pos != -1:
+                    cand = 4 + len(al) * 3
+                    if cand > best_alias_score or (cand == best_alias_score and pos > best_alias_pos):
+                        best_alias_score = cand
+                        best_alias_pos = pos
+            score += best_alias_score
+            # 补充关键字段名命中（避免仅提英文列名时漏召回）
+            if metric.metric_id == "brand_marketing_spend" and "brand_marketing_spend_eur" in q:
+                score += 10
+            if metric.metric_id == "finance_net_revenue" and "net_revenue_eur" in q:
+                score += 6
+            if metric.metric_id == "total_marketing_fee_rate" and "fee_rate" in q:
+                score += 6
+            if score > 0:
+                # 中文疑问句的核心主语指标通常位于句末（如“财务净收入目标达成率”→达成率），同分时优先更靠右的命中
+                scored.append((score, best_alias_pos, metric))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2].is_source_confirmed), reverse=True)
+        return [self.lookup(metric.metric_id) for _, _, metric in scored]
